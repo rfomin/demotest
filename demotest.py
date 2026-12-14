@@ -124,9 +124,9 @@ def skip_reason(record, opts):
 def select(opts):
     wanted = [int(v) for value in opts.complevel for v in value.split(',') if v.strip()]
     # Demos are always paged by id: many entries of the global feed carry no play
-    # date and DSDA ignores a date order for them. Newest first when only the lower
-    # bound is given, so paging stops as soon as the bound is passed.
-    sort = 'id:desc' if opts.date_from and not opts.date_to else 'id:asc'
+    # date and DSDA ignores a date order for them. Newest first, except when only
+    # the upper bound is given: then oldest first stops paging at that bound.
+    sort = 'id:asc' if opts.date_to and not opts.date_from else 'id:desc'
     print('feed: %s, order: %s, limit: %d demo(s), page size: 200'
           % (', '.join(opts.wad) if opts.wad else 'all wads', sort, opts.limit))
     filters = []
@@ -147,10 +147,13 @@ def select(opts):
                 break
             pages += 1
             values = sorted(v for v in (upload_of(r) for r in entries) if v)
-            bound = opts.date_to if sort.endswith('asc') else opts.date_from
-            if bound and values and ((sort.endswith('asc') and values[0] > bound) or
-                                     (sort.endswith('desc') and values[-1] < bound)):
-                print('stop: page %d is past %s' % (page, bound))
+            # Newest first can stop early: a demo is never recorded after it was
+            # uploaded, so once a whole page predates the lower bound, nothing
+            # older can match. Oldest first has no such guarantee, because an old
+            # recording may be uploaded at any time, so it is bounded by --limit.
+            if (sort == 'id:desc' and opts.date_from and values
+                    and values[-1] < opts.date_from):
+                print('stop: page %d is older than %s' % (page, opts.date_from))
                 break
 
             kept, page_blocked = 0, {}
@@ -259,7 +262,7 @@ def run_download(opts):
                                               demo, record['category'], record['level']))
 
     write_config(records, opts.config)
-    print('config: %s (%d demos)' % (opts.config, len(records)))
+    print('config: %s (%d demos)' % (Path(opts.config).resolve(), len(records)))
     if blocked:
         print('skipped: ' + ', '.join('%s %d' % item for item in sorted(blocked.items())))
 
@@ -284,11 +287,11 @@ def find_iwad(directory, name):
     directory = Path(directory)
     path = directory / (name.upper() + '.WAD')
     if path.exists():
-        return path
+        return path.resolve()
     for candidate in directory.iterdir():
         if candidate.stem.lower() == name.lower():
-            return candidate
-    return path
+            return candidate.resolve()
+    return path.resolve()
 
 
 def build_command_line(record, iwad):
@@ -343,16 +346,17 @@ def call_port(args):
             shutil.copyfile(source, target)
 
     shutil.rmtree(work, ignore_errors=True)
-    return {'exit_code': exit_code, 'seconds': seconds, 'produced': produced, 'log': log}
+    return {'index': index, 'exit_code': exit_code, 'seconds': seconds,
+            'produced': produced, 'log': log}
 
 
 def compare(name):
     expected_path = Path(EXPECTED_DIR, result_name(name))
     actual_path = output_path(name)
     if not expected_path.exists():
-        return 'no-expected', 0
+        return 'no-expected', []
     if not actual_path.exists():
-        return 'missing', 0
+        return 'missing', []
 
     # Ignore whitespace (diff -w)
     def normalize(line):
@@ -363,10 +367,8 @@ def compare(name):
 
     diff = list(difflib.unified_diff(expected, actual, lineterm=''))
     if diff:
-        print('name: ' + name)
-        sys.stdout.writelines('\n'.join(diff) + '\n')
-        return 'diff', len(diff)
-    return 'ok', 0
+        return 'diff', diff
+    return 'ok', []
 
 
 def run_program(opts):
@@ -375,11 +377,13 @@ def run_program(opts):
         source_port = source_port.with_suffix('.exe')
     source_port = Path(source_port).resolve()
     if not source_port.exists():
-        sys.exit('Doom port is not found.')
+        sys.exit('Doom port is not found: %s' % source_port)
 
-    with open(opts.config, 'rb') as stream:
+    config_path = Path(opts.config).resolve()
+    with open(config_path, 'rb') as stream:
         config = tomllib.load(stream)
     records = config['demo']
+    print('port: %s, config: %s, demos: %d' % (source_port, config_path, len(records)))
 
     if opts.iwad:
         iwad = resolve(opts.iwad)
@@ -387,8 +391,10 @@ def run_program(opts):
             sys.exit('IWAD is not found: %s' % iwad)
         opts.iwad_path = str(iwad)
     elif opts.iwad_dir:
-        if not Path(opts.iwad_dir).is_dir():
-            sys.exit('IWAD directory is not found: %s' % opts.iwad_dir)
+        iwad_dir = Path(opts.iwad_dir).resolve()
+        if not iwad_dir.is_dir():
+            sys.exit('IWAD directory is not found: %s' % iwad_dir)
+        opts.iwad_dir = str(iwad_dir)
         opts.iwad_path = ''
     else:
         if not Path(EXTRACT_DIR, 'miniwad.wad').exists():
@@ -409,47 +415,58 @@ def run_program(opts):
     if opts.expected:
         Path(EXPECTED_DIR).mkdir(exist_ok=True)
 
+    rows, problems, recorded = [None] * len(records), 0, 0
+    if opts.expected:
+        print('recording the reference output in %s' % Path(EXPECTED_DIR).resolve())
+
     with Pool(processes=opts.jobs) as pool:
-        results = pool.map(call_port, [(n, source_port, record, opts)
-                                       for n, record in enumerate(records)])
+        tasks = [(n, source_port, record, opts) for n, record in enumerate(records)]
+        for done, result in enumerate(pool.imap_unordered(call_port, tasks), 1):
+            record = records[result['index']]
+            checks = [key for key in ('levelstat', 'statdump') if key in record]
+            causes, diff_lines, reports = [], 0, []
 
-    rows, problems, recorded = [], 0, 0
-    for record, result in zip(records, results):
-        checks = [key for key in ('levelstat', 'statdump') if key in record]
-        causes, diff_lines = [], 0
+            if result['exit_code'] == 'timeout':
+                causes.append('timeout')
+            elif result['exit_code'] != 0:
+                causes.append('error')
 
-        if result['exit_code'] == 'timeout':
-            causes.append('timeout')
-        elif result['exit_code'] != 0:
-            causes.append('error')
-            if result['log']:
-                print('%s: %s' % (record['demo'], result['log']))
-
-        for key in checks:
-            if opts.expected:
-                target = Path(EXPECTED_DIR, result_name(record[key]))
-                if result['produced'].get(key):
-                    shutil.copyfile(output_path(record[key]), target)
-                    recorded += 1
-                else:
+            for key in checks:
+                if opts.expected:
+                    target = Path(EXPECTED_DIR, result_name(record[key]))
+                    if result['produced'].get(key):
+                        shutil.copyfile(output_path(record[key]), target)
+                        recorded += 1
+                    else:
+                        causes.append('missing')
+                elif not result['produced'].get(key):
                     causes.append('missing')
-            elif not result['produced'].get(key):
-                causes.append('missing')
-            else:
-                status, count = compare(record[key])
-                causes.append(status)
-                diff_lines += count
+                else:
+                    status, diff = compare(record[key])
+                    causes.append(status)
+                    if diff:
+                        diff_lines += len(diff)
+                        reports.append('name: %s\n%s' % (record[key], '\n'.join(diff)))
 
-        status = max(causes, key=STATUS_RANK.get) if causes else (
-            'expected' if opts.expected else 'ok')
-        if status not in ('ok', 'expected', 'no-expected'):
-            problems += 1
-            print('%-10s %s' % (status, record['demo']))
+            status = max(causes, key=STATUS_RANK.get) if causes else (
+                'expected' if opts.expected else 'ok')
+            if status not in ('ok', 'expected', 'no-expected'):
+                problems += 1
 
-        rows.append([record.get('id', ''), record['demo'],
-                     record.get('wad_short', record['wad']),
-                     record.get('complevel', ''), '+'.join(checks), status,
-                     result['exit_code'], diff_lines, result['seconds']])
+            rows[result['index']] = [
+                record.get('id', ''), record['demo'],
+                record.get('wad_short', record['wad']),
+                record.get('complevel', ''), '+'.join(checks), status,
+                result['exit_code'], diff_lines, result['seconds']]
+
+            print('[%d/%d] %s (%s) %s %.1fs'
+                  % (done, len(records), result_name(record['demo']),
+                     result_name(record['wad']), status, result['seconds']),
+                  flush=True)
+            for report in reports:
+                print(report)
+            if status == 'error' and result['log']:
+                print('    ' + result['log'])
 
     table = Path(OUTPUT_DIR, source_port.stem + '.csv')
     with table.open('w', newline='') as stream:
@@ -458,7 +475,7 @@ def run_program(opts):
                          'exit_code', 'diff_lines', 'seconds'])
         writer.writerows(rows)
 
-    print('%s: %d demos, %d problems%s' % (table, len(rows), problems,
+    print('%s: %d demos, %d problems%s' % (table.resolve(), len(rows), problems,
           ', %d expected files' % recorded if opts.expected else ''))
     if problems:
         sys.exit(1)

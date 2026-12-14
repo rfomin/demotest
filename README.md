@@ -79,10 +79,14 @@ with a date filter costs about one page request plus one request per distinct wa
 There is no sort option: the feed is always ordered by id. Dates are not usable for
 ordering, because many demos have no play date and DSDA then falls back to id anyway.
 
-The order is oldest first, and flips to newest first when `--date-from` is given without
-`--date-to`. Newest first lets paging stop as soon as the page is past the bound instead
-of scanning the whole archive. The bound is checked against `upload_date`, which is never
-earlier than the recording date, so the early stop cannot skip a matching demo.
+The order is newest first, so `download --limit 10` takes the ten latest uploads. With
+`--date-to` alone it flips to oldest first, which is the natural direction for "demos
+recorded up to a date".
+
+Paging stops early only in the newest-first direction: a demo is never recorded after it
+was uploaded, so once a whole page predates `--date-from`, nothing older can match. The
+oldest-first direction has no such guarantee — an old recording can be uploaded at any
+time — so it is bounded by `--limit` and `--max-pages` only.
 
 ### Requests and caching
 
@@ -100,7 +104,7 @@ page 1/665: 200 demos, 10 kept, 10 selected (skipped: cl9 3)
 stop: limit of 10 demo(s) reached
 [1/10] 133406 zone300 zone300.lmp UV Max 2
 ...
-config: config.toml (11 demos)
+config: C:\develop\demotest\config.toml (11 demos)
 skipped: cl9 3, zdoom 6
 ```
 
@@ -137,6 +141,27 @@ The command line per demo is:
 
 `SDL_VIDEODRIVER=dummy` is exported for the port, which keeps it off screen together
 with `-nodraw`.
+
+### Progress
+
+Every finished demo prints one line as soon as it is done, in completion order, while the
+CSV keeps the order of the config:
+
+```
+port: C:\develop\woof\build_release\src\woof.exe, config: C:\develop\demotest\config.toml, demos: 3
+[1/3] s201-111.lmp (scythe2.wad) ok 4.7s
+[2/3] s208-033.lmp (scythe2.wad) diff 5.2s
+name: scythe2_21612.levelstat.txt
+@@ -1 +1 @@
+-MAP08 - 0:33.83 ( 0:34)  K:  36/36   I: 29/68   S: 3/3
++MAP08 - 0:33.84 ( 0:34)  K:  36/36   I: 29/68   S: 3/3
+[3/3] s231-047.lmp (scythe2.wad) error 0.4s
+    G_DoPlayDemo: Invalid demo
+output\woof.csv: 3 demos, 2 problems
+```
+
+Paths given on the command line and in messages are absolute; the last line is the
+resolved CSV path.
 
 ### Statuses
 
@@ -204,10 +229,16 @@ against `extract\`, so hand-written configs that use bare names still work.
 
 ## Examples
 
-Demos of one wad, oldest first, only the vanilla engine:
+Demos of one wad, newest first (the default), only the vanilla engine:
 
 ```
 python demotest.py download --wad scythe2 --limit 20 --complevel 2
+```
+
+Demos of one wad recorded up to a date, oldest first:
+
+```
+python demotest.py download --wad scythe2 --limit 20 --date-to 2006-01-01 --complevel 2
 ```
 
 Ten newest demos recorded since June 2026, from all wads:
