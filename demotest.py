@@ -23,7 +23,7 @@ EXTRACT_DIR = 'extract'
 EXPECTED_DIR = 'expected'
 OUTPUT_DIR = 'output'
 DOWNLOAD_DIR = 'downloads'
-CMD_BASE = ['-iwad', 'miniwad.wad', '-nodraw', '-noblit', '-nosound', '-nogui']
+CMD_BASE = ['-nodraw', '-noblit', '-nosound', '-nogui']
 WAD_SUFFIXES = ('.wad',)
 DEH_SUFFIXES = ('.deh', '.bex')
 STATUS_RANK = {'expected': 0, 'ok': 0, 'no-expected': 1, 'diff': 2, 'missing': 2,
@@ -123,24 +123,17 @@ def skip_reason(record, opts):
 
 def select(opts):
     wanted = [int(v) for value in opts.complevel for v in value.split(',') if v.strip()]
-    # The order decides which date bound can stop paging early: oldest-first
-    # runs into --date-to, newest-first runs into --date-from.
-    sort = opts.sort or ('date:desc' if opts.date_from and not opts.date_to
-                         else 'date:asc')
-    if not opts.wad and sort.startswith('date'):
-        # many demos of the global feed carry no play date, and DSDA then sorts
-        # them by id anyway; paging by id keeps the "stop past the bound" logic
-        sort = 'id:desc' if sort.endswith('desc') else 'id:asc'
-        print('note: all wads are paged by id, since demos may have no play date')
-    print('feed: %s, sort: %s, limit: %d demo(s), page size: 200'
+    # Demos are always paged by id: many entries of the global feed carry no play
+    # date and DSDA ignores a date order for them. Newest first when only the lower
+    # bound is given, so paging stops as soon as the bound is passed.
+    sort = 'id:desc' if opts.date_from and not opts.date_to else 'id:asc'
+    print('feed: %s, order: %s, limit: %d demo(s), page size: 200'
           % (', '.join(opts.wad) if opts.wad else 'all wads', sort, opts.limit))
     filters = []
     if wanted:
         filters.append('complevel ' + ','.join(str(v) for v in wanted))
     if opts.date_from or opts.date_to:
         filters.append('date %s..%s' % (opts.date_from or '', opts.date_to or ''))
-    if opts.records:
-        filters.append('records only')
     if filters:
         print('filters: ' + ', '.join(filters))
 
@@ -148,14 +141,12 @@ def select(opts):
     for short in opts.wad or [None]:
         page, pages = 1, 0
         while len(demos) < opts.limit and pages < opts.max_pages:
-            data = api('demos', opts, wad=short, page=page, per=200, sort_by=sort,
-                       only_records='true' if opts.records else None)
+            data = api('demos', opts, wad=short, page=page, per=200, sort_by=sort)
             entries = data['demos']
             if not entries:
                 break
             pages += 1
-            field = upload_of if sort.startswith('id') else date_of
-            values = sorted(v for v in (field(r) for r in entries) if v)
+            values = sorted(v for v in (upload_of(r) for r in entries) if v)
             bound = opts.date_to if sort.endswith('asc') else opts.date_from
             if bound and values and ((sort.endswith('asc') and values[0] > bound) or
                                      (sort.endswith('desc') and values[-1] < bound)):
@@ -243,31 +234,29 @@ def run_download(opts):
             print('%s: no demo in the archive' % record['file'])
             continue
 
-        stem = PurePath(urllib.parse.urlparse(record['file']).path).stem.lower()
-        demo = next((name for name in lmps if PurePath(name).stem.lower() == stem), None)
-        if demo is None:
-            demo = max(lmps, key=lambda name: Path(demo_dir, name).stat().st_size)
-
-        out = {
-            'id': record['id'],
-            'wad_short': short,
-            'wad': (wad_dir / wads[0].name).as_posix(),
-            'iwad': info.get('iwad', ''),
-            'complevel': record['level'],
-            'demo': (demo_dir / demo).as_posix(),
-        }
-        if demo_dehs:
-            out['deh'] = (demo_dir / demo_dehs[0]).as_posix()
-        elif wad_dehs:
-            out['deh'] = (wad_dir / wad_dehs[0]).as_posix()
-        name = '%s_%s' % (short, record['id'])
-        if opts.checks in ('levelstat', 'both'):
-            out['levelstat'] = name + '.levelstat.txt'
-        if opts.checks in ('statdump', 'both'):
-            out['statdump'] = name + '.statdump.txt'
-        records.append(out)
-        print('[%d/%d] %s %s %s %s' % (number, len(demos), record['id'], short,
-                                       record['category'], record['level']))
+        for demo in sorted(lmps):
+            out = {
+                'id': record['id'],
+                'wad_short': short,
+                'wad': (wad_dir / wads[0].name).as_posix(),
+                'iwad': info.get('iwad', ''),
+                'complevel': record['level'],
+                'demo': (demo_dir / demo).as_posix(),
+            }
+            if demo_dehs:
+                out['deh'] = (demo_dir / demo_dehs[0]).as_posix()
+            elif wad_dehs:
+                out['deh'] = (wad_dir / wad_dehs[0]).as_posix()
+            name = '%s_%s' % (short, record['id'])
+            if len(lmps) > 1:
+                name += '_' + PurePath(demo).stem
+            if opts.checks in ('levelstat', 'both'):
+                out['levelstat'] = name + '.levelstat.txt'
+            if opts.checks in ('statdump', 'both'):
+                out['statdump'] = name + '.statdump.txt'
+            records.append(out)
+            print('[%d/%d] %s %s %s %s %s' % (number, len(demos), record['id'], short,
+                                              demo, record['category'], record['level']))
 
     write_config(records, opts.config)
     print('config: %s (%d demos)' % (opts.config, len(records)))
@@ -291,8 +280,19 @@ def resolve(name):
     return fallback.resolve() if fallback.exists() else path.resolve()
 
 
-def build_command_line(record):
-    cmd = list(CMD_BASE)
+def find_iwad(directory, name):
+    directory = Path(directory)
+    path = directory / (name.upper() + '.WAD')
+    if path.exists():
+        return path
+    for candidate in directory.iterdir():
+        if candidate.stem.lower() == name.lower():
+            return candidate
+    return path
+
+
+def build_command_line(record, iwad):
+    cmd = ['-iwad', str(iwad)] + list(CMD_BASE)
     cmd += ['-file', str(resolve(record['wad']))]
     if 'deh' in record:
         cmd += ['-deh', str(resolve(record['deh']))]
@@ -314,7 +314,9 @@ def call_port(args):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
 
-    cmd = [str(source_port)] + build_command_line(record)
+    iwad = (find_iwad(opts.iwad_dir, record.get('iwad') or 'doom2')
+            if opts.iwad_dir else opts.iwad_path)
+    cmd = [str(source_port)] + build_command_line(record, iwad)
     start = time.monotonic()
     log = ''
     try:
@@ -379,11 +381,23 @@ def run_program(opts):
         config = tomllib.load(stream)
     records = config['demo']
 
-    if not Path(EXTRACT_DIR, 'miniwad.wad').exists():
-        if not Path('miniwad.zip').exists():
-            sys.exit('miniwad.zip is not found.')
-        extract('miniwad.zip', Path(EXTRACT_DIR), WAD_SUFFIXES)
+    if opts.iwad:
+        iwad = resolve(opts.iwad)
+        if not iwad.exists():
+            sys.exit('IWAD is not found: %s' % iwad)
+        opts.iwad_path = str(iwad)
+    elif opts.iwad_dir:
+        if not Path(opts.iwad_dir).is_dir():
+            sys.exit('IWAD directory is not found: %s' % opts.iwad_dir)
+        opts.iwad_path = ''
+    else:
+        if not Path(EXTRACT_DIR, 'miniwad.wad').exists():
+            if not Path('miniwad.zip').exists():
+                sys.exit('No IWAD: pass --iwad or --iwad-dir, or put miniwad.zip here.')
+            extract('miniwad.zip', Path(EXTRACT_DIR), WAD_SUFFIXES)
+        opts.iwad_path = str(Path(EXTRACT_DIR, 'miniwad.wad').resolve())
 
+    os.environ['SDL_VIDEODRIVER'] = 'dummy'
     os.environ['DOOMWADDIR'] = str(Path(EXTRACT_DIR).resolve())
     Path(OUTPUT_DIR).mkdir(exist_ok=True)
     Path('work').mkdir(exist_ok=True)
@@ -463,11 +477,6 @@ def parse_args():
     engine.add_argument('--date-from', help="Demos recorded from this date (YYYY-MM-DD).")
     engine.add_argument('--complevel', action='append', default=[],
                         help="Keep these complevels, e.g. 2 or 2,9,11.")
-    engine.add_argument('--sort', default=None,
-                        choices=['date:asc', 'date:desc', 'id:asc', 'id:desc'],
-                        help="Demo feed order. Default: date:desc with --date-from, "
-                             "date:asc otherwise, so paging stops early.")
-    engine.add_argument('--records', action='store_true', help="Records only.")
     engine.add_argument('--checks', default='levelstat',
                         choices=['levelstat', 'statdump', 'both'])
     engine.add_argument('--delay', default=1.0, type=float,
@@ -482,6 +491,9 @@ def parse_args():
     runner.add_argument('--port', dest='port', required=True, help="Path to Doom port.")
     runner.add_argument('--jobs', dest='jobs', default=1, type=int, help="Set the number of jobs.")
     runner.add_argument('--config', default='config.toml')
+    runner.add_argument('--iwad', help="IWAD file for every demo. Default: miniwad.wad.")
+    runner.add_argument('--iwad-dir',
+                        help="Directory with IWADs; every demo picks its own by the iwad field.")
     runner.add_argument('--expected', action='store_true',
                         help="Store the results in expected/ as the reference.")
     runner.add_argument('--demo-timeout', default=600, type=int,
