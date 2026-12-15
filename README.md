@@ -52,6 +52,8 @@ python demotest.py download [options]
 | `--date-to DATE` | | Keep demos recorded on or before this date (`YYYY-MM-DD`). |
 | `--date-from DATE` | | Keep demos recorded on or after this date. |
 | `--complevel N` | any | Keep these complevels, repeatable or comma separated (`2` or `2,9,11`). |
+| `--level NAME` | any | Keep this level, repeatable, e.g. `--level "Map 01" --level E1M1 --level E2M5s`. Matches case-insensitively; multilevel names such as `"Episode 1"`, `D1ALL` and `D2ALL` are accepted too. |
+| `--multilevel` | off | Keep only multilevel demos (`Episode N`, `D1ALL`/`D2All`, `HexAll`, …). |
 | `--checks MODE` | `levelstat` | `levelstat`, `statdump` or `both`. |
 | `--delay SECONDS` | `1.0` | Pause before every HTTP request. |
 | `--timeout SECONDS` | `30` | Socket timeout of one request. |
@@ -63,9 +65,11 @@ python demotest.py download [options]
 
 1. The demo feed is paged 200 entries at a time with `per=200`, ordered by demo id.
 2. Each entry is filtered: the ZDoom family (`gzdoom`, `lzdoom`, `qzdoom`, `zdoom`,
-   `zandronum`, `skulltag`), `suspect` and `cheated` are always dropped. TAS and coop
-   demos are kept: coop demos set `netgame` from the demo header and need no extra flag.
+   `zandronum`, `skulltag`) is always dropped.
 3. `--date-to` / `--date-from` are applied here; DSDA has no date filter parameter.
+   `--level` and `--multilevel` filter on the demo's DSDA `level` field: single levels
+   look like `Map 01`, `E1M1` or `E2M5s` (secret exit), while anything else
+   (`Episode 1`, `D1ALL`, `D2ALL`, `HexAll`) is multilevel.
 4. The wad of a candidate is resolved through `/api/wads/<name>` (cached), and the
    complevel is derived: `cl<N>` from the `engine` string, or, when the string has no
    suffix, `3` for `doom`, `4` for `tnt`/`plutonia`, else `2`.
@@ -134,7 +138,7 @@ directory is removed. `-statdump` is likewise written there and copied out.
 The command line per demo is:
 
 ```
-<port> -iwad <iwad> -nodraw -noblit -nosound -nogui
+<port> -iwad <iwad> -nodraw -nosound
        -file <wad> [-deh <deh>] [-complevel <n>]
        -timedemo <demo> [-statdump <name>] [-levelstat]
 ```
@@ -253,6 +257,24 @@ Demos recorded before 2005 in a set of wads, both outputs:
 python demotest.py download --wad doom2 --wad plutonia --wad tnt --date-to 2005-01-01 --checks both
 ```
 
+Only demos of specific levels, including a secret exit:
+
+```
+python demotest.py download --wad doom --limit 20 --level E2M5s
+```
+
+Only multilevel demos:
+
+```
+python demotest.py download --limit 20 --multilevel
+```
+
+Only full-game demos:
+
+```
+python demotest.py download --limit 20 --level D2ALL
+```
+
 Gentle crawl of the site:
 
 ```
@@ -264,12 +286,6 @@ Record the reference and compare another port:
 ```
 python demotest.py run --port C:\ports\woof\woof.exe --jobs 8 --expected
 python demotest.py run --port C:\ports\dsda-doom\dsda-doom.exe --jobs 8
-```
-
-Run a batch that mixes base games with real IWADs:
-
-```
-python demotest.py run --port C:\ports\dsda-doom\dsda-doom.exe --iwad-dir C:\wads --jobs 8
 ```
 
 Run a single IWAD batch with a tighter per-demo limit:

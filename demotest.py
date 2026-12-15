@@ -26,6 +26,7 @@ DOWNLOAD_DIR = 'downloads'
 CMD_BASE = ['-nodraw', '-nosound']
 WAD_SUFFIXES = ('.wad',)
 DEH_SUFFIXES = ('.deh', '.bex')
+SINGLE_LEVEL = re.compile(r'^(?:Map \d+[a-z]?|E\d+M\d+[a-z]?)$', re.I)
 STATUS_RANK = {'expected': 0, 'ok': 0, 'no-expected': 1, 'diff': 2, 'missing': 2,
                'error': 3, 'timeout': 3}
 ZDOOM = re.compile(r'\b(gzdoom|lzdoom|qzdoom|zdoom|zandronum|skulltag)\b', re.I)
@@ -108,16 +109,24 @@ def complevel_of(record, info):
     return VANILLA_IWADS.get(info.get('iwad', ''), 2)
 
 
+def is_multilevel(level):
+    return bool(level) and not SINGLE_LEVEL.match(level)
+
+
 def skip_reason(record, opts):
     if ZDOOM.search(record.get('engine') or ''):
         return 'zdoom'
-    if record.get('suspect') or record.get('cheated'):
-        return 'suspect'
     date = date_of(record)
     if opts.date_to and date and date > opts.date_to:
         return 'too new'
     if opts.date_from and date and date < opts.date_from:
         return 'too old'
+    level = record.get('level') or ''
+    if opts.multilevel and not is_multilevel(level):
+        return 'single level'
+    if opts.level and level.casefold() not in {
+            value.strip().casefold() for value in opts.level}:
+        return 'level'
     return None
 
 
@@ -134,6 +143,10 @@ def select(opts):
         filters.append('complevel ' + ','.join(str(v) for v in wanted))
     if opts.date_from or opts.date_to:
         filters.append('date %s..%s' % (opts.date_from or '', opts.date_to or ''))
+    if opts.level:
+        filters.append('level ' + ', '.join(opts.level))
+    if opts.multilevel:
+        filters.append('multilevel only')
     if filters:
         print('filters: ' + ', '.join(filters))
 
@@ -494,6 +507,11 @@ def parse_args():
     engine.add_argument('--date-from', help="Demos recorded from this date (YYYY-MM-DD).")
     engine.add_argument('--complevel', action='append', default=[],
                         help="Keep these complevels, e.g. 2 or 2,9,11.")
+    engine.add_argument('--level', action='append', default=[],
+                        help="Keep this level, repeatable, e.g. 'Map 01', E1M1, "
+                             "E2M5s, 'Episode 1', D1ALL, D2ALL.")
+    engine.add_argument('--multilevel', action='store_true',
+                        help="Keep only multilevel demos (Episode N, D1ALL, D2ALL).")
     engine.add_argument('--checks', default='levelstat',
                         choices=['levelstat', 'statdump', 'both'])
     engine.add_argument('--delay', default=1.0, type=float,
